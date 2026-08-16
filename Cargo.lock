@@ -256,9 +256,9 @@ dependencies = [
 
 [[package]]
 name = "lr2021"
-version = "0.12.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f2f7bc59df1b9266dbb4fbc8d3f087619a512d75d17707656917dbfec4aebcb"
+checksum = "b38d060ea26cdedea52f2e8fd035ec6c844710827f50411775c550bfa300996b"
 dependencies = [
  "embassy-embedded-hal",
  "embassy-time",
