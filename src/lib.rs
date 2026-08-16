@@ -7,6 +7,12 @@ use embassy_time::Duration;
 
 pub use lora_phy::{mod_traits::*, mod_params::*, RxMode};
 
+/// How long to wait for BUSY to fall before giving up.
+/// Same 100ms the driver's own cmd_wr_begin waits, so nothing here is more impatient than
+/// the layer underneath. It bounds a failure rather than a success: a healthy chip clears
+/// BUSY in well under a millisecond.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
 /// Wrapper around the Lr2021 Driver to implement the LoRaPhy traits
 /// This allows integration in lora-rs which provide a LoRaWAN stack implementation
 pub struct Lr2021LoraPhy<O, SPI, IRQ, M:BusyPin> {
@@ -90,12 +96,21 @@ impl<O, SPI, IRQ, M:BusyPin> RadioKind for Lr2021LoraPhy<O,SPI,IRQ,M>
         self.driver.reset().await.map_err(|_| RadioError::Reset)
     }
 
+    /// Waking a chip that is not asleep hangs it: wake_up() pulls NSS low, which the LR2021
+    /// reads as the start of a command frame and answers by asserting BUSY, so the wait is
+    /// for an opcode that is never sent. lora-phy calls this with the mode its own state
+    /// machine recorded, which after LoRa::init's reset says Sleep while the chip is really
+    /// in STDBY_RC -- so this fires on every cold start.
+    /// Poll BUSY first and believe the pin over the bookkeeping. wait_ready with a zero
+    /// duration reads the pin before it consults the timeout, so it is a poll, not a wait.
     async fn ensure_ready(&mut self, mode: RadioMode) -> Result<(), RadioError> {
+        let busy = self.driver.wait_ready(Duration::from_nanos(0)).await.is_err();
         match mode {
-            RadioMode::Sleep => {
-                self.driver.wake_up().await.map_err(|_| RadioError::DIO1)
+            RadioMode::Sleep if busy => {
+                self.driver.wake_up().await.map_err(|_| RadioError::Busy)
             }
-            _ => self.driver.wait_ready(Duration::from_nanos(0)).await.map_err(|_| RadioError::DIO1)
+            // Awake already, or a mode whose readiness is just BUSY falling
+            _ => self.driver.wait_ready(BUSY_TIMEOUT).await.map_err(|_| RadioError::Busy)
         }
     }
 
@@ -205,12 +220,33 @@ impl<O, SPI, IRQ, M:BusyPin> RadioKind for Lr2021LoraPhy<O,SPI,IRQ,M>
         }
     }
 
+    /// Read exactly the packet, then leave the FIFO empty.
+    /// rd_rx_fifo_to reads buffer.len() bytes, not pkt_len, and lora-phy hands us a buffer
+    /// sized for the largest packet the caller might receive -- so reading into it whole
+    /// pulls far more than arrived. The FIFO is a stream with a read pointer rather than a
+    /// mailbox, so anything over-read, or left behind, offsets every later packet.
+    /// The damage is silent and cumulative: a header read a byte late still parses, so the
+    /// symptom is plausible traffic between addresses that do not exist, and packets
+    /// addressed to us going unnoticed.
+    /// Clearing is unconditional because the other way to leave residue is a packet larger
+    /// than the caller's buffer, which is never read at all.
     async fn get_rx_payload(&mut self, _params: &PacketParams, rx_buffer: &mut [u8]) -> Result<u8, RadioError> {
         let pkt_len = self.driver.get_rx_pkt_len().await.map_err(|_| RadioError::OpError(8))? as usize;
-        match self.driver.rd_rx_fifo_to(rx_buffer).await {
-            Ok(_) => Ok(pkt_len as u8), // Should be OK: Lora packets are < 256
-            Err(_) => Err(RadioError::OpError(9)),
+
+        let oversized = pkt_len > rx_buffer.len();
+        if !oversized {
+            self.driver.rd_rx_fifo_to(&mut rx_buffer[..pkt_len]).await.map_err(|_| RadioError::OpError(9))?;
         }
+
+        // The cost is a packet that arrived while this one was being read out. That is the
+        // right trade: a dropped frame is one frame, a desynchronised read pointer never
+        // recovers.
+        self.driver.clear_rx_fifo().await.map_err(|_| RadioError::OpError(20))?;
+
+        if oversized {
+            return Err(RadioError::PayloadSizeUnexpected(pkt_len));
+        }
+        Ok(pkt_len as u8) // Should be OK: Lora packets are < 256
     }
 
     async fn get_rx_packet_status(&mut self) -> Result<PacketStatus, RadioError> {
