@@ -1,11 +1,27 @@
 #![no_std]
 
-use lr2021::{BusyAsync, BusyPin, Lr2021, lora::{ExitMode, HeaderType, Ldro, LoraBw, LoraCr, LoraModulationParams, LoraPacketParams, Sf}, radio::{PacketType, RampTime}, status::Intr, system::{ChipMode, DioNum}};
+use lr2021::{BusyAsync, BusyPin, Lr2021, lora::{HeaderType, Ldro, LoraBw, LoraCadParams, LoraCr, LoraModulationParams, LoraPacketParams, Sf}, radio::{PacketType, RampTime}, status::Intr, system::{ChipMode, DioNum}};
 use embedded_hal::digital::{OutputPin, InputPin};
 use embedded_hal_async::{digital::Wait, spi::SpiBus};
 use embassy_time::Duration;
 
 pub use lora_phy::{mod_traits::*, mod_params::*, RxMode};
+
+/// Spreading factor in the driver's own enum
+/// Needed by both set_modulation_params and do_cad, since the CAD detection threshold
+/// depends on it
+fn spreading_factor(sf: SpreadingFactor) -> Sf {
+    match sf {
+        SpreadingFactor::_5  => Sf::Sf5,
+        SpreadingFactor::_6  => Sf::Sf6,
+        SpreadingFactor::_7  => Sf::Sf7,
+        SpreadingFactor::_8  => Sf::Sf8,
+        SpreadingFactor::_9  => Sf::Sf9,
+        SpreadingFactor::_10 => Sf::Sf10,
+        SpreadingFactor::_11 => Sf::Sf11,
+        SpreadingFactor::_12 => Sf::Sf12,
+    }
+}
 
 /// Wrapper around the Lr2021 Driver to implement the LoRaPhy traits
 /// This allows integration in lora-rs which provide a LoRaWAN stack implementation
@@ -129,16 +145,7 @@ impl<O, SPI, IRQ, M:BusyPin> RadioKind for Lr2021LoraPhy<O,SPI,IRQ,M>
     }
 
     async fn set_modulation_params(&mut self, mdltn_params: &ModulationParams) -> Result<(), RadioError> {
-        let sf = match mdltn_params.spreading_factor {
-            SpreadingFactor::_5  => Sf::Sf5,
-            SpreadingFactor::_6  => Sf::Sf6,
-            SpreadingFactor::_7  => Sf::Sf7,
-            SpreadingFactor::_8  => Sf::Sf8,
-            SpreadingFactor::_9  => Sf::Sf9,
-            SpreadingFactor::_10 => Sf::Sf10,
-            SpreadingFactor::_11 => Sf::Sf11,
-            SpreadingFactor::_12 => Sf::Sf12,
-        };
+        let sf = spreading_factor(mdltn_params.spreading_factor);
         let bw = match mdltn_params.bandwidth {
             Bandwidth::_7KHz => LoraBw::Bw7,
             Bandwidth::_10KHz => LoraBw::Bw10,
@@ -225,7 +232,14 @@ impl<O, SPI, IRQ, M:BusyPin> RadioKind for Lr2021LoraPhy<O,SPI,IRQ,M>
 
     async fn do_cad(&mut self, mdltn_params: &ModulationParams) -> Result<(), RadioError> {
         self.set_modulation_params(mdltn_params).await?;
-        self.driver.set_lora_cad_params(4, false, 9, ExitMode::CadOnly, 0, None)
+        // 0.13 takes a LoraCadParams, and its thr is no longer optional: 0.12 accepted
+        // det_peak: None, which omitted the byte and let the firmware pick. new_cad_only
+        // fills in lora_cad_thr(), the value the driver documents as recommended for the
+        // SF and symbol count. The pnr delta stays 9 as before; new_cad_only defaults it
+        // to 0, which is a different CAD sensitivity rather than a port.
+        let mut params = LoraCadParams::new_cad_only(spreading_factor(mdltn_params.spreading_factor), 4, false);
+        params.delta = 9;
+        self.driver.set_lora_cad_params(&params)
             .await.map_err(|_| RadioError::OpError(11))?;
         self.driver.set_lora_cad().await.map_err(|_| RadioError::OpError(12))
     }
